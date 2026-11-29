@@ -4,7 +4,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
@@ -19,11 +19,18 @@ enum State {
 }
 
 const A113_CAPTURE_BITS_PER_SAMPLE: u16 = 32;
+const IO_TIMEOUT: Duration = Duration::from_secs(1);
+const RESTART_DELAY: Duration = Duration::from_secs(1);
+
+struct RecorderInner {
+    state: State,
+    stop_tx: Option<watch::Sender<bool>>,
+    arecord_child: Arc<Mutex<Option<Child>>>,
+    read_thread: Option<JoinHandle<()>>,
+}
 
 pub struct AudioRecorder {
-    state: Arc<Mutex<State>>,
-    arecord_thread: Arc<Mutex<Option<Child>>>,
-    read_thread: Arc<Mutex<Option<JoinHandle<()>>>>,
+    inner: Mutex<RecorderInner>,
 }
 
 static INSTANCE: LazyLock<AudioRecorder> = LazyLock::new(AudioRecorder::new);
@@ -31,9 +38,12 @@ static INSTANCE: LazyLock<AudioRecorder> = LazyLock::new(AudioRecorder::new);
 impl AudioRecorder {
     fn new() -> Self {
         Self {
-            state: Arc::new(Mutex::new(State::Idle)),
-            arecord_thread: Arc::new(Mutex::new(None)),
-            read_thread: Arc::new(Mutex::new(None)),
+            inner: Mutex::new(RecorderInner {
+                state: State::Idle,
+                stop_tx: None,
+                arecord_child: Arc::new(Mutex::new(None)),
+                read_thread: None,
+            }),
         }
     }
 
@@ -42,20 +52,18 @@ impl AudioRecorder {
     }
 
     pub async fn stop_recording(&self) -> Result<(), AppError> {
-        let mut state = self.state.lock().await;
-        if *state == State::Idle {
+        let mut inner = self.inner.lock().await;
+        if inner.state == State::Idle
+            && inner.read_thread.is_none()
+            && inner.arecord_child.lock().await.is_none()
+        {
             return Ok(());
         }
 
-        if let Some(read_thread) = self.read_thread.lock().await.take() {
-            read_thread.abort();
+        cleanup_inner(&mut inner).await;
+        if inner.state != State::Idle {
+            return Err("failed to stop recording cleanly".into());
         }
-
-        if let Some(mut arecord_thread) = self.arecord_thread.lock().await.take() {
-            let _ = timeout(Duration::from_millis(100), arecord_thread.kill()).await;
-        }
-
-        *state = State::Idle;
         Ok(())
     }
 
@@ -68,16 +76,31 @@ impl AudioRecorder {
         F: Fn(Vec<u8>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<(), AppError>> + Send + 'static,
     {
-        let mut state = self.state.lock().await;
-        if *state == State::Recording {
-            return Ok(());
+        let mut inner = self.inner.lock().await;
+        if inner.state == State::Recording {
+            let stopping = inner.stop_tx.as_ref().is_some_and(|tx| *tx.borrow());
+            let alive = inner
+                .read_thread
+                .as_ref()
+                .is_some_and(|handle| !handle.is_finished());
+            if !stopping && alive {
+                return Ok(());
+            }
+            cleanup_inner(&mut inner).await;
+            if inner.state != State::Idle {
+                return Err("previous recording is still stopping".into());
+            }
         }
 
         let requested_config = config.unwrap_or_else(|| (*AUDIO_CONFIG).clone());
         let capture_config = capture_config_for_recording(&requested_config);
-        let mut arecord_thread = spawn_arecord(&capture_config)?;
+        let mut initial_child = spawn_arecord(&capture_config)?;
+        let initial_stdout = initial_child.stdout.take().unwrap();
+        *inner.arecord_child.lock().await = Some(initial_child);
 
-        let mut stdout = arecord_thread.stdout.take().unwrap();
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let arecord_child = inner.arecord_child.clone();
+
         let read_thread = tokio::spawn(async move {
             let bytes_per_sample = (capture_config.bits_per_sample.max(8) / 8) as usize;
             let bytes_per_frame = bytes_per_sample * capture_config.channels.max(1) as usize;
@@ -88,33 +111,164 @@ impl AudioRecorder {
 
             let mut accumulated_data = Vec::with_capacity(target_size * 2);
             let mut buffer = vec![0u8; read_size];
+            let mut stdout_opt = Some(initial_stdout);
 
             loop {
-                match timeout(Duration::from_millis(500), stdout.read(&mut buffer)).await {
-                    Ok(Ok(size)) if size > 0 => {
-                        accumulated_data.extend_from_slice(&buffer[..size]);
-                        while accumulated_data.len() >= target_size {
-                            let data_to_send =
-                                accumulated_data.drain(..target_size).collect::<Vec<u8>>();
-                            let data_to_send =
-                                transform_stream_chunk(data_to_send, &requested_config, &capture_config);
-                            if !data_to_send.is_empty() {
-                                let _ = on_stream(data_to_send).await;
+                let mut stdout = match stdout_opt.take() {
+                    Some(stdout) => stdout,
+                    None => match spawn_arecord(&capture_config).map_err(|err| err.to_string()) {
+                        Ok(mut child) => {
+                            let stdout = child.stdout.take().unwrap();
+                            let mut guard = arecord_child.lock().await;
+                            if *stop_rx.borrow() {
+                                let _ = timeout(IO_TIMEOUT, child.kill()).await;
+                                break;
+                            }
+                            *guard = Some(child);
+                            drop(guard);
+                            println!("✅ 录音进程已重新拉起");
+                            stdout
+                        }
+                        Err(err) => {
+                            println!("❌ 重新拉起录音进程失败: {err}");
+                            tokio::select! {
+                                biased;
+                                _ = stop_rx.changed() => {
+                                    if *stop_rx.borrow() {
+                                        break;
+                                    }
+                                }
+                                _ = tokio::time::sleep(RESTART_DELAY) => {}
+                            }
+                            continue;
+                        }
+                    },
+                };
+
+                accumulated_data.clear();
+                let mut stopped = false;
+
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = stop_rx.changed() => {
+                            if *stop_rx.borrow() {
+                                stopped = true;
+                                break;
+                            }
+                        }
+                        res = timeout(IO_TIMEOUT, stdout.read(&mut buffer)) => {
+                            match res {
+                                Ok(Ok(size)) if size > 0 => {
+                                    accumulated_data.extend_from_slice(&buffer[..size]);
+                                    while accumulated_data.len() >= target_size {
+                                        let data_to_send =
+                                            accumulated_data.drain(..target_size).collect::<Vec<u8>>();
+                                        let data_to_send = transform_stream_chunk(
+                                            data_to_send,
+                                            &requested_config,
+                                            &capture_config,
+                                        );
+                                        if !data_to_send.is_empty() {
+                                            tokio::select! {
+                                                biased;
+                                                _ = stop_rx.changed() => {
+                                                    if *stop_rx.borrow() {
+                                                        stopped = true;
+                                                        break;
+                                                    }
+                                                }
+                                                _ = on_stream(data_to_send) => {}
+                                            }
+                                            if stopped {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if stopped {
+                                        break;
+                                    }
+                                }
+                                _ => break,
                             }
                         }
                     }
-                    _ => break,
+                }
+
+                drop(stdout);
+                let mut child_cleared = kill_stored_child(&arecord_child).await;
+                while !child_cleared {
+                    if stopped || *stop_rx.borrow() {
+                        break;
+                    }
+                    println!("⚠️ 等待旧录音进程退出，1s 后重试...");
+                    tokio::select! {
+                        biased;
+                        _ = stop_rx.changed() => {
+                            if *stop_rx.borrow() {
+                                stopped = true;
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(RESTART_DELAY) => {}
+                    }
+                    child_cleared = kill_stored_child(&arecord_child).await;
+                }
+
+                if stopped || *stop_rx.borrow() {
+                    break;
+                }
+
+                println!("⚠️ 录音进程异常退出，1s 后自动重启...");
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(RESTART_DELAY) => {}
                 }
             }
-
-            let _ = AudioRecorder::instance().stop_recording().await;
         });
 
-        self.arecord_thread.lock().await.replace(arecord_thread);
-        self.read_thread.lock().await.replace(read_thread);
-
-        *state = State::Recording;
+        inner.stop_tx = Some(stop_tx);
+        inner.read_thread = Some(read_thread);
+        inner.state = State::Recording;
         Ok(())
+    }
+}
+
+async fn kill_stored_child(arecord_child: &Mutex<Option<Child>>) -> bool {
+    let mut guard = arecord_child.lock().await;
+    if let Some(child) = guard.as_mut() {
+        let _ = timeout(IO_TIMEOUT, child.kill()).await;
+        if child.try_wait().ok().flatten().is_some() {
+            *guard = None;
+        }
+    }
+    guard.is_none()
+}
+
+async fn cleanup_inner(inner: &mut RecorderInner) {
+    if let Some(stop_tx) = inner.stop_tx.as_ref() {
+        let _ = stop_tx.send(true);
+    }
+
+    if let Some(read_thread) = inner.read_thread.as_mut() {
+        if !read_thread.is_finished() && timeout(IO_TIMEOUT, &mut *read_thread).await.is_err() {
+            read_thread.abort();
+            let _ = timeout(IO_TIMEOUT, &mut *read_thread).await;
+        }
+        if read_thread.is_finished() {
+            inner.read_thread = None;
+        }
+    }
+
+    let child_cleared = kill_stored_child(&inner.arecord_child).await;
+    if inner.read_thread.is_none() && child_cleared {
+        inner.stop_tx = None;
+        inner.state = State::Idle;
     }
 }
 
@@ -181,6 +335,7 @@ fn spawn_arecord(config: &AudioConfig) -> Result<Child, AppError> {
             "--period-size",
             &config.period_size.to_string(),
         ])
+        .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
